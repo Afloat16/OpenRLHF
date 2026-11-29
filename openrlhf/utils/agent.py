@@ -290,7 +290,8 @@ class SingleTurnAgentExecutor(AgentExecutorBase):
         # Compute reward/score after generation.
         if self.reward_endpoints:
             try:
-                query = hf_tokenizer.decode(output["observation_tokens"], skip_special_tokens=False)
+                # Reward functions strip the original prompt, even after token truncation or decoding cleanup.
+                query = prompt + hf_tokenizer.decode(action_token_ids, skip_special_tokens=False)
                 if self.reward_func:
                     rewards_info_list = await self._fetch_rewards_via_func([query], [prompt], [label])
                 else:

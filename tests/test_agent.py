@@ -3,6 +3,7 @@ import importlib.util
 import logging
 import sys
 from collections import Counter
+from contextlib import AsyncExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -156,3 +157,81 @@ def test_multiturn_truncation_reaches_reward_penalty(agent_modules, finish_reaso
         expected_reward = penalty_coef if penalty_coef < 0 else expected_reward * penalty_coef
     assert count == int(expected_truncated)
     assert experience.rewards.item() == expected_reward
+
+
+@pytest.mark.parametrize("transport", ["python", "http"])
+@pytest.mark.parametrize("prompt_mode", ["short", "truncated", "cleaned"])
+@pytest.mark.parametrize("reply,expected_reward", [("No answer.", 0.0), (r"\boxed{7}", 1.0), (r"\boxed{8}", 0.0)])
+def test_singleturn_reward_prefix_tracks_the_original_prompt(transport, prompt_mode, reply, expected_reward):
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    from examples.python.math_reward_func import reward_func
+    from openrlhf.utils.agent import SingleTurnAgentExecutor
+
+    vocabulary = {char: i for i, char in enumerate(pre_tokenizers.ByteLevel.alphabet())}
+    backend = Tokenizer(models.BPE(vocabulary, []))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.decoder = decoders.ByteLevel()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, clean_up_tokenization_spaces=prompt_mode == "cleaned"
+    )
+    prompt = r"Find the value of \boxed{7}. "
+    if prompt_mode == "truncated":
+        prompt = "Context " * 200 + prompt
+    elif prompt_mode == "cleaned":
+        prompt = r"Find the value . \boxed{7} . "
+    prompt_ids = tokenizer.encode(prompt, add_special_tokens=False)
+    action_ids = tokenizer.encode(reply, add_special_tokens=False)
+    payloads = []
+
+    class Engine:
+        async def generate(self, token_ids, params, **kwargs):
+            # Use the prompt/response budgets from the shipped ProRL/FlashREINFORCE recipes.
+            assert token_ids == prompt_ids[-1024:]
+            assert params.max_tokens == 8192
+            return SimpleNamespace(
+                outputs=[SimpleNamespace(token_ids=action_ids, text=reply, finish_reason="stop", logprobs=None)]
+            )
+
+    async def run():
+        async with AsyncExitStack() as stack:
+            if transport == "http":
+
+                async def get_reward(request):
+                    payload = await request.json()
+                    payloads.append(payload)
+                    result = reward_func(payload["query"], payload["prompts"], payload["labels"])
+                    return web.json_response(
+                        {"rewards": result["rewards"].tolist(), "scores": result["scores"].tolist()}
+                    )
+
+                app = web.Application()
+                app.router.add_post("/reward", get_reward)
+                server = await stack.enter_async_context(TestServer(app))
+                executor = SingleTurnAgentExecutor(str(server.make_url("/reward")))
+            else:
+                path = Path(__file__).resolve().parents[1] / "examples/python/math_reward_func.py"
+                executor = SingleTurnAgentExecutor(str(path))
+                original_reward_func = executor.reward_func
+
+                def record_reward(queries, prompts, labels):
+                    payloads.append({"query": queries, "prompts": prompts, "labels": labels})
+                    return original_reward_func(queries, prompts, labels)
+
+                executor.reward_func = record_reward
+            return await executor.execute(
+                prompt, "7", SimpleNamespace(max_tokens=8192, logprobs=None), 9216, tokenizer, Engine()
+            )
+
+    output = asyncio.run(run())
+    assert float(torch.as_tensor(output["reward"]).reshape(-1)[0]) == expected_reward
+    assert payloads == [
+        {
+            "query": [prompt + tokenizer.decode(action_ids, skip_special_tokens=False)],
+            "prompts": [prompt],
+            "labels": ["7"],
+        }
+    ]
+    assert output["prompt"] == prompt
+    assert output["observation_tokens"] == prompt_ids[-1024:] + action_ids
