@@ -145,7 +145,24 @@ def _parse_latex(expr: str) -> str:
     expr = expr.replace("\\tfrac", "\\frac")
     expr = expr.replace("\\dfrac", "\\frac")
     expr = expr.replace("\\frac", " \\frac")
-    expr = latex2text.LatexNodes2Text().latex_to_text(expr)
+    # Keep compound fraction arguments grouped; bare numbers preserve mixed-number parsing.
+    context = latex2text.get_default_latex_context_db()
+    context.add_context_category(
+        "math-fractions",
+        macros=[
+            latex2text.MacroTextSpec(
+                "frac",
+                simplify_repl=lambda node, l2tobj: "/".join(
+                    text
+                    if re.fullmatch(r"\s*[+-]?\s*(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\s*", text)
+                    else f"({text})"
+                    for text in map(l2tobj.node_to_text, node.nodeargd.argnlist)
+                ),
+            )
+        ],
+        prepend=True,
+    )
+    expr = latex2text.LatexNodes2Text(latex_context=context).latex_to_text(expr)
     expr = expr.replace("√", "sqrt")
     expr = expr.replace("π", "pi")
     expr = expr.replace("∞", "inf")
